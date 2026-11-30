@@ -98,12 +98,12 @@ export interface Placement {
 }
 
 interface State {
-  cursor: number;
-  window: number;
-  used: number;
+  cursor: [number, number];
+  window: [number, number];
+  used: [number, number];
   remaining: number[];
   debt: number[];
-  last: number;
+  last: [number, number];
   blocks: Placement[];
   cost: number;
   score: number;
@@ -128,19 +128,41 @@ export function selectCalendarBlocksDetailed(
     advanceDeadlineDays?: number;
     debt?: Map<number, number>;
     timezone?: string;
+    concurrentWindows?: Window[];
+    concurrentFuture?: Window[];
+    concurrentCap?: number;
+    concurrentRest?: number;
   }
 ): SelectCalendarBlocksResult {
   const rejectedReasons = new Map<number, OptimizerRejectReason>();
   if (!tasks.length) return { placements: [], rejectedReasons };
-  if (!windows.length) {
+
+  const trackWindows: [Window[], Window[]] = [
+    windows,
+    options.concurrentWindows ?? windows,
+  ];
+  const trackFuture: [Window[], Window[]] = [
+    future,
+    options.concurrentFuture ?? future,
+  ];
+  if (!trackWindows[0].length && !trackWindows[1].length) {
     tasks.forEach(t => rejectedReasons.set(t.id, 'outside_work_window'));
     return { placements: [], rejectedReasons };
   }
 
-  const allWindows = [...windows, ...future];
-  const day = windows[0].day;
+  const trackAllWindows: [Window[], Window[]] = [
+    [...trackWindows[0], ...trackFuture[0]],
+    [...trackWindows[1], ...trackFuture[1]],
+  ];
+  const day = trackWindows[0][0]?.day ?? trackWindows[1][0].day;
   const { cap, rest, maxChunk, minChunk, allowSplit, timezone } = options;
+  const trackCap: [number, number] = [cap, options.concurrentCap ?? cap];
+  const trackRest: [number, number] = [rest, options.concurrentRest ?? rest];
   const advanceDays = Math.max(0, Number(options.advanceDeadlineDays ?? 0));
+  const earliestStart = Math.min(
+    trackWindows[0][0]?.start ?? Infinity,
+    trackWindows[1][0]?.start ?? Infinity
+  );
 
   const items = tasks.map(task => {
     const duration = Math.max(1, Math.ceil(task.duration_minutes || 45));
@@ -152,7 +174,7 @@ export function selectCalendarBlocksDetailed(
     const importance = normalizeScoreTo100(task.importance, task.score_scale) / 100;
     const due = deadlineMs(task.deadline, timezone);
     const softTargetDue = Number.isFinite(due) && advanceDays > 0
-      ? Math.max(windows[0].start, due - advanceDays * 86400_000)
+      ? Math.max(earliestStart, due - advanceDays * 86400_000)
       : due;
     return {
       duration,
@@ -162,10 +184,16 @@ export function selectCalendarBlocksDetailed(
       due,
       softTargetDue,
       hard: task.deadline_kind === 'hard' && Number.isFinite(due),
+      concurrent: task.is_concurrent === 1,
       extra: task.urgency_pace === 'urgent' ? 1 : task.urgency_pace === 'later' ? 0 : task.urgency_pace === 'soon' ? 0.5 : 0,
       missed: task.time_mode === 'daily_fixed' ? recurringDebt(task, new Date(day), timezone) : 0,
     };
   });
+
+  const hasTrack: [boolean, boolean] = [
+    items.some(item => !item.concurrent),
+    items.some(item => item.concurrent),
+  ];
 
   const phase = (index: number, left: number) => {
     const { plan, planTotal } = items[index];
@@ -178,22 +206,25 @@ export function selectCalendarBlocksDetailed(
     return Math.ceil(left / Math.ceil(left / maxChunk));
   };
 
-  const capacity = (cursor: number, due: number, used: number) => {
+  const capacity = (track: 0 | 1, cursor: number, due: number, used: number) => {
     const byDay = new Map<number, number>();
-    for (const w of allWindows) {
+    for (const w of trackAllWindows[track]) {
       const minutes = Math.floor((Math.min(w.end, due) - Math.max(w.start, cursor)) / MINUTE);
       if (minutes > 0) byDay.set(w.day, (byDay.get(w.day) || 0) + minutes);
     }
     let total = 0;
-    for (const [key, value] of byDay) total += Math.min(value, Math.max(0, cap - (key === day ? used : 0)));
+    for (const [key, value] of byDay) {
+      total += Math.min(value, Math.max(0, trackCap[track] - (key === day ? used : 0)));
+    }
     return total;
   };
 
   const pressure = (index: number, remaining: number, cursor: number, used: number) => {
-    const { due, softTargetDue, hard } = items[index];
+    const { due, softTargetDue, hard, concurrent } = items[index];
     if (!remaining || !Number.isFinite(due)) return 0;
+    const track: 0 | 1 = concurrent ? 1 : 0;
     const effectiveDue = hard ? due : softTargetDue;
-    const available = capacity(cursor, effectiveDue, used);
+    const available = capacity(track, cursor, effectiveDue, used);
     const load = remaining / Math.max(available, 1);
     const raw = deadlinePressure(load, hard) + (!hard ? Math.max(0, cursor - due) / (7 * 86400_000) : 0);
     return raw / (1 + raw);
@@ -201,12 +232,15 @@ export function selectCalendarBlocksDetailed(
 
   const hard = items.map((item, i) => item.hard ? i : -1).filter(i => i >= 0).sort((a, b) => items[a].due - items[b].due);
 
-  const checkWitness = (state: State, required: number[]): { ok: boolean; budgetExhausted: boolean } => {
+  const checkTrackWitness = (track: 0 | 1, state: State, required: number[]): { ok: boolean; budgetExhausted: boolean } => {
     if (required.every(i => !state.remaining[i])) return { ok: true, budgetExhausted: false };
+    const wins = trackAllWindows[track];
+    const capT = trackCap[track];
+    const restT = trackRest[track];
     let demand = 0;
     for (const i of required) {
       demand += state.remaining[i];
-      if (demand > capacity(state.cursor, items[i].due, state.used)) {
+      if (demand > capacity(track, state.cursor[track], items[i].due, state.used[track])) {
         return { ok: false, budgetExhausted: false };
       }
     }
@@ -219,10 +253,10 @@ export function selectCalendarBlocksDetailed(
         budgetExhausted = true;
         return false;
       }
-      if (window >= allWindows.length) return false;
-      const w = allWindows[window];
+      if (window >= wins.length) return false;
+      const w = wins[window];
       if (cursor > w.end) {
-        const nextW = allWindows[window + 1];
+        const nextW = wins[window + 1];
         return !!nextW && visit(window + 1, nextW.start, nextW.day === w.day ? used : 0);
       }
       // Prune early when remaining required work cannot possibly fit before earliest hard due
@@ -230,7 +264,7 @@ export function selectCalendarBlocksDetailed(
       for (const i of required) {
         if (!left[i]) continue;
         cumLeft += left[i];
-        if (cursor + cumLeft * MINUTE > items[i].due && cumLeft > capacity(cursor, items[i].due, used)) {
+        if (cursor + cumLeft * MINUTE > items[i].due && cumLeft > capacity(track, cursor, items[i].due, used)) {
           return false;
         }
       }
@@ -238,26 +272,45 @@ export function selectCalendarBlocksDetailed(
         if (!left[i]) continue;
         const minutes = phase(i, left[i]);
         const end = cursor + minutes * MINUTE;
-        if (end > Math.min(w.end, items[i].due) || used + minutes > cap) continue;
+        if (end > Math.min(w.end, items[i].due) || used + minutes > capT) continue;
         left[i] -= minutes;
-        const next = end + rest * MINUTE <= w.end ? end + rest * MINUTE : end;
+        const next = end + restT * MINUTE <= w.end ? end + restT * MINUTE : end;
         if (visit(window, next, used + minutes)) return true;
         left[i] += minutes;
       }
-      const next = allWindows[window + 1];
+      const next = wins[window + 1];
       return !!next && visit(window + 1, next.start, next.day === w.day ? used : 0);
     };
-    return { ok: visit(state.window, state.cursor, state.used), budgetExhausted };
+    return { ok: visit(state.window[track], state.cursor[track], state.used[track]), budgetExhausted };
   };
 
-  const terminal = windows[windows.length - 1].end;
+  const checkWitness = (state: State, required: number[]): { ok: boolean; budgetExhausted: boolean } => {
+    const req0 = required.filter(i => !items[i].concurrent);
+    const req1 = required.filter(i => items[i].concurrent);
+    const r0 = checkTrackWitness(0, state, req0);
+    if (!r0.ok) return r0;
+    const r1 = checkTrackWitness(1, state, req1);
+    return { ok: r0.ok && r1.ok, budgetExhausted: r0.budgetExhausted || r1.budgetExhausted };
+  };
+
+  const trackTerminal: [number, number] = [
+    trackWindows[0].length ? trackWindows[0][trackWindows[0].length - 1].end : day,
+    trackWindows[1].length ? trackWindows[1][trackWindows[1].length - 1].end : day,
+  ];
+  const initialCursor: [number, number] = [
+    hasTrack[0] ? (trackWindows[0][0]?.start ?? trackTerminal[0]) : trackTerminal[0],
+    hasTrack[1] ? (trackWindows[1][0]?.start ?? trackTerminal[1]) : trackTerminal[1],
+  ];
   const initial: State = {
-    cursor: windows[0].start,
-    window: 0,
-    used: 0,
+    cursor: initialCursor,
+    window: [
+      hasTrack[0] ? 0 : trackWindows[0].length,
+      hasTrack[1] ? 0 : trackWindows[1].length,
+    ],
+    used: [0, 0],
     remaining: items.map(item => item.duration),
     debt: tasks.map(task => options.debt?.get(task.id) || 0),
-    last: -1,
+    last: [-1, -1],
     blocks: [],
     cost: 0,
     score: 0,
@@ -290,8 +343,9 @@ export function selectCalendarBlocksDetailed(
 
   const rank = (s: State) => {
     const progress = items.reduce((sum, item, i) => {
-      const before = pressure(i, item.duration, terminal, s.used);
-      const after = pressure(i, s.remaining[i], terminal, s.used);
+      const t: 0 | 1 = item.concurrent ? 1 : 0;
+      const before = pressure(i, item.duration, trackTerminal[t], s.used[t]);
+      const after = pressure(i, s.remaining[i], trackTerminal[t], s.used[t]);
       // Base 0.6 guarantee ensures scheduling an eligible low-importance task strictly beats idle skipping
       const value = 0.6 + 2 * item.importance + 0.25 * item.extra + 0.15 * item.missed;
       return sum + ((s.remaining[i] - item.duration) * value +
@@ -300,13 +354,17 @@ export function selectCalendarBlocksDetailed(
     return progress + 2 * fairness(s.debt, s.remaining) + s.cost;
   };
 
+  const activeCap = (hasTrack[0] ? trackCap[0] : 0) + (hasTrack[1] ? trackCap[1] : 0);
   const topsis = (s: State) => {
     const total = items.reduce((sum, item) => sum + item.duration, 0);
     const costs = [
       items.reduce((sum, item, i) => sum + s.remaining[i] * item.importance, 0) / total,
-      items.reduce((sum, _, i) => sum + s.remaining[i] * pressure(i, s.remaining[i], terminal, 0), 0) / total,
+      items.reduce((sum, item, i) => {
+        const t: 0 | 1 = item.concurrent ? 1 : 0;
+        return sum + s.remaining[i] * pressure(i, s.remaining[i], trackTerminal[t], 0);
+      }, 0) / total,
       Math.min(1, fairness(s.debt, s.remaining) / items.length),
-      Math.max(0, Math.min(1, s.cost / (1 + cap / BLOCK))),
+      Math.max(0, Math.min(1, s.cost / (1 + activeCap / BLOCK))),
     ];
     const good = Math.hypot(...costs);
     const bad = Math.hypot(...costs.map(x => 1 - x));
@@ -314,73 +372,107 @@ export function selectCalendarBlocksDetailed(
   };
   const compare = (a: State, b: State) => Math.round(a.score * 1000) - Math.round(b.score * 1000) || b.tie - a.tie;
 
+  const beamWidth = hasTrack[0] && hasTrack[1] ? Math.max(WIDTH, 48) : WIDTH;
   let best: State | undefined;
   let beam = [initial];
   while (beam.length) {
     const next: State[] = [];
     for (const s of beam) {
-      if (s.window >= windows.length) {
+      const done0 = s.window[0] >= trackWindows[0].length;
+      const done1 = s.window[1] >= trackWindows[1].length;
+      if (done0 && done1) {
         if (!best || compare(s, best) < 0) best = s;
         continue;
       }
-      const w = windows[s.window];
+      // Advance the track with the earlier chronological cursor so both tracks stay synchronized without redundant interleavings
+      const track: 0 | 1 = !done0 && (done1 || s.cursor[0] <= s.cursor[1]) ? 0 : 1;
+      const wins = trackWindows[track];
+      const allWins = trackAllWindows[track];
+      const capT = trackCap[track];
+      const restT = trackRest[track];
+      const w = wins[s.window[track]];
+      const cur = s.cursor[track];
+      const usedT = s.used[track];
+
       const push = (candidate: State) => {
         if (!checkWitness(candidate, required).ok) return;
         candidate.score = rank(candidate);
         candidate.tie = topsis(candidate);
         next.push(candidate);
       };
+
+      const skipWindow = [...s.window] as [number, number];
+      const skipCursor = [...s.cursor] as [number, number];
+      const skipUsed = [...s.used] as [number, number];
+      skipWindow[track] = s.window[track] + 1;
+      skipCursor[track] = allWins[s.window[track] + 1]?.start ?? trackTerminal[track];
+      skipUsed[track] = allWins[s.window[track] + 1]?.day === day ? usedT : 0;
       push({
         ...s,
-        window: s.window + 1,
-        cursor: allWindows[s.window + 1]?.start ?? terminal,
-        used: allWindows[s.window + 1]?.day === day ? s.used : 0,
+        window: skipWindow,
+        cursor: skipCursor,
+        used: skipUsed,
       });
+
       const eligible = items.map((item, i) => {
-        if (rejected.has(i) || !s.remaining[i] || (item.hard && s.cursor >= item.due)) return 0;
-        const urgency = Math.min(1, 0.25 * item.extra + 0.75 * pressure(i, s.remaining[i], s.cursor, s.used) + 0.15 * item.missed);
+        const itemTrack: 0 | 1 = item.concurrent ? 1 : 0;
+        if (itemTrack !== track || rejected.has(i) || !s.remaining[i] || (item.hard && cur >= item.due)) return 0;
+        const urgency = Math.min(1, 0.25 * item.extra + 0.75 * pressure(i, s.remaining[i], cur, usedT) + 0.15 * item.missed);
         return (0.2 + item.importance ** 2) * (1 + 0.5 * urgency);
       });
       for (const [i, weight] of eligible.entries()) {
         if (!weight) continue;
         const item = items[i];
         const desired = phase(i, s.remaining[i]);
-        const fits = Math.floor((Math.min(w.end, item.hard ? item.due : Infinity) - s.cursor) / MINUTE);
-        const minutes = Math.min(desired, cap - s.used, fits);
+        const fits = Math.floor((Math.min(w.end, item.hard ? item.due : Infinity) - cur) / MINUTE);
+        const minutes = Math.min(desired, capT - usedT, fits);
         if (minutes <= 0 || (minutes < desired && (!allowSplit || item.hard || item.plan.length || minutes < minChunk))) continue;
-        const end = s.cursor + minutes * MINUTE;
-        const pause = end + rest * MINUTE <= w.end ? rest : 0;
+        const end = cur + minutes * MINUTE;
+        const pause = end + restT * MINUTE <= w.end ? restT : 0;
         const remaining = s.remaining.slice();
         remaining[i] -= minutes;
         const sum = eligible.reduce((a, b) => a + b, 0);
-        const debt = s.debt.map((d, j) => d + minutes * eligible[j] / sum - (i === j ? minutes : 0));
+        const debt = s.debt.map((d, j) => {
+          const jTrack: 0 | 1 = items[j].concurrent ? 1 : 0;
+          if (jTrack !== track) return d;
+          return d + minutes * eligible[j] / sum - (i === j ? minutes : 0);
+        });
         // Mild fragment penalty scales gently so filling valid >= minChunk gaps still strictly beats leaving them empty
         const cut = minutes < desired ? (0.08 + 0.16 * (1 - minutes / desired) ** 2) * (minutes / BLOCK) : 0;
         const overdueWaiting = items.reduce((sumW, other, j) => {
-          if (j === i || !s.remaining[j] || other.hard || !Number.isFinite(other.due)) return sumW;
-          const overdueDays = Math.max(0, (s.cursor - other.due) / 86400_000);
+          const jTrack: 0 | 1 = other.concurrent ? 1 : 0;
+          if (jTrack !== track || j === i || !s.remaining[j] || other.hard || !Number.isFinite(other.due)) return sumW;
+          const overdueDays = Math.max(0, (cur - other.due) / 86400_000);
           return sumW + (overdueDays > 0 ? 0.6 * other.importance * (1 + Math.min(overdueDays / 7, 1)) : 0);
         }, 0) * minutes / BLOCK;
-        const switching = s.last >= 0 && s.last !== i ? 0.05 : 0;
-        const night = getLocalHour(s.cursor, timezone) < 6 ? 0.15 : 0;
+        const switching = s.last[track] >= 0 && s.last[track] !== i ? 0.05 : 0;
+        const night = getLocalHour(cur, timezone) < 6 ? 0.15 : 0;
         // Only grant onTime bonus when this block finishes the soft-deadline task before its due timestamp
         const onTime = !item.hard && remaining[i] === 0 && end <= item.due && Number.isFinite(item.due) ? 0.2 : 0;
-        const delay = Math.max(0, s.cursor - initial.cursor) / Math.max(MINUTE, terminal - initial.cursor);
+        const delay = Math.max(0, cur - initialCursor[track]) / Math.max(MINUTE, trackTerminal[track] - initialCursor[track]);
+
+        const nextCursor = [...s.cursor] as [number, number];
+        const nextUsed = [...s.used] as [number, number];
+        const nextLast = [...s.last] as [number, number];
+        nextCursor[track] = end + pause * MINUTE;
+        nextUsed[track] = usedT + minutes;
+        nextLast[track] = i;
+
         push({
           ...s,
-          cursor: end + pause * MINUTE,
-          used: s.used + minutes,
+          cursor: nextCursor,
+          used: nextUsed,
           remaining,
           debt,
-          last: i,
-          blocks: [...s.blocks, { index: i, start: s.cursor, minutes, rest: pause }],
+          last: nextLast,
+          blocks: [...s.blocks, { index: i, start: cur, minutes, rest: pause }],
           // Single-count fairness solely in rank() rather than double-counting in step cost
           cost: s.cost + cut + switching + overdueWaiting + (night - onTime + 0.08 * delay * item.importance) * minutes / BLOCK,
         });
       }
     }
     next.sort(compare);
-    beam = next.slice(0, WIDTH);
+    beam = next.slice(0, beamWidth);
   }
   if (best && options.debt) tasks.forEach((task, i) => options.debt!.set(task.id, best!.debt[i]));
 
@@ -388,9 +480,14 @@ export function selectCalendarBlocksDetailed(
   if (best) {
     tasks.forEach((task, i) => {
       if (best!.remaining[i] > 0 && !rejectedReasons.has(task.id)) {
+        const t: 0 | 1 = items[i].concurrent ? 1 : 0;
         rejectedReasons.set(
           task.id,
-          items[i].hard ? 'hard_deadline_violation' : 'insufficient_capacity'
+          trackWindows[t].length === 0
+            ? 'outside_work_window'
+            : items[i].hard
+              ? 'hard_deadline_violation'
+              : 'insufficient_capacity'
         );
       }
     });
@@ -411,6 +508,11 @@ export function selectCalendarBlocks(
     allowSplit: boolean;
     advanceDeadlineDays?: number;
     debt?: Map<number, number>;
+    timezone?: string;
+    concurrentWindows?: Window[];
+    concurrentFuture?: Window[];
+    concurrentCap?: number;
+    concurrentRest?: number;
   }
 ): Placement[] {
   return selectCalendarBlocksDetailed(tasks, windows, future, options).placements;

@@ -1,4 +1,4 @@
-import { deadlinePressure, recurringDebt } from './calendarOptimizer.js';
+import { deadlinePressure, recurringDebt, selectCalendarBlocksDetailed } from './calendarOptimizer.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Task, UserSettings } from '../models/types.js';
@@ -605,5 +605,87 @@ test('computeScheduleLockUntil and isScheduleBlockTimeLocked handle rolling hour
     isScheduleBlockTimeLocked('2026-11-27T10:30:00.000Z', '2026-11-27T11:30:00.000Z', lock4h, fridayNow),
     false
   );
+});
+
+test('selectCalendarBlocksDetailed schedules concurrent tasks in parallel with exclusive tasks without overlapping each other', () => {
+  const day = new Date(2026, 10, 30, 0, 0, 0, 0).getTime();
+  const winStart = new Date(2026, 10, 30, 9, 0, 0, 0).getTime();
+  const winEnd1h = new Date(2026, 10, 30, 10, 0, 0, 0).getTime();
+  const winEndLong = new Date(2026, 10, 30, 11, 30, 0, 0).getTime();
+
+  const exclusive = makeTask({ id: 201, title: '主线程深度工作', duration_minutes: 60, importance: 90, is_concurrent: 0 });
+  const concurrent1 = makeTask({ id: 202, title: '双线程听播客', duration_minutes: 60, importance: 80, is_concurrent: 1 });
+  const concurrent2 = makeTask({ id: 203, title: '双线程挂机编译', duration_minutes: 60, importance: 75, is_concurrent: 1 });
+
+  // 1) In a single 60m window, exclusive + concurrent both fit in parallel
+  const tightRes = selectCalendarBlocksDetailed(
+    [exclusive, concurrent1],
+    [{ start: winStart, end: winEnd1h, day }],
+    [],
+    { cap: 360, rest: 10, maxChunk: 90, minChunk: 30, allowSplit: true }
+  );
+  assert.equal(tightRes.placements.length, 2);
+  assert.equal(tightRes.rejectedReasons.size, 0);
+  assert.equal(tightRes.placements[0].start, winStart);
+  assert.equal(tightRes.placements[1].start, winStart);
+
+  // 2) Two concurrent tasks stay sequential on the concurrent track while overlapping the exclusive task
+  const multiRes = selectCalendarBlocksDetailed(
+    [exclusive, concurrent1, concurrent2],
+    [{ start: winStart, end: winEndLong, day }],
+    [],
+    { cap: 360, rest: 10, maxChunk: 90, minChunk: 30, allowSplit: true }
+  );
+  assert.equal(multiRes.placements.length, 3);
+  const cBlocks = multiRes.placements.filter(p => p.index === 1 || p.index === 2).sort((a, b) => a.start - b.start);
+  assert.equal(cBlocks.length, 2);
+  assert.ok(cBlocks[0].start + cBlocks[0].minutes * 60_000 <= cBlocks[1].start, 'Concurrent tasks must not overlap each other');
+});
+
+test('selectCalendarBlocksDetailed supports independent concurrentWindows and hard deadlines across parallel tracks', () => {
+  const day = new Date(2026, 10, 30, 0, 0, 0, 0).getTime();
+  const t0900 = new Date(2026, 10, 30, 9, 0, 0, 0).getTime();
+  const t1000 = new Date(2026, 10, 30, 10, 0, 0, 0).getTime();
+  const t1100 = new Date(2026, 10, 30, 11, 0, 0, 0).getTime();
+
+  const hardExclusive = makeTask({
+    id: 301,
+    title: '硬截止主线程任务',
+    duration_minutes: 60,
+    importance: 90,
+    deadline_kind: 'hard',
+    deadline: new Date(t1100).toISOString(),
+    is_concurrent: 0,
+  });
+  const hardConcurrent = makeTask({
+    id: 302,
+    title: '硬截止双线程任务',
+    duration_minutes: 60,
+    importance: 85,
+    deadline_kind: 'hard',
+    deadline: new Date(t1000).toISOString(),
+    is_concurrent: 1,
+  });
+
+  // Exclusive track is blocked 09:00-10:00, free 10:00-11:00; concurrent track is free 09:00-11:00
+  const res = selectCalendarBlocksDetailed(
+    [hardExclusive, hardConcurrent],
+    [{ start: t1000, end: t1100, day }],
+    [],
+    {
+      cap: 360,
+      rest: 10,
+      maxChunk: 90,
+      minChunk: 30,
+      allowSplit: true,
+      concurrentWindows: [{ start: t0900, end: t1100, day }],
+    }
+  );
+  assert.equal(res.placements.length, 2);
+  assert.equal(res.rejectedReasons.size, 0);
+  const exBlock = res.placements.find(p => p.index === 0)!;
+  const coBlock = res.placements.find(p => p.index === 1)!;
+  assert.equal(exBlock.start, t1000);
+  assert.equal(coBlock.start, t0900);
 });
 

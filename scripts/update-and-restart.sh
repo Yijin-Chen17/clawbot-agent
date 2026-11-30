@@ -13,15 +13,20 @@ APP_DIR="/home/calcury/app/clawbot-agent"
 SERVICE_USER="calcury"
 SERVICE_NAME="clawbot-agent"
 
-# 2. 如果当前以 root (或 sudo) 身份运行，自动切换为 calcury 执行以防文件所有权混乱
-if [ "$(id -u)" -eq 0 ]; then
+# 2. 整个部署过程必须使用服务账号，包括访问其私有的 PM2 socket。
+# 目录可写并不代表其他用户有权连接 rpc.sock。
+if [ "$(id -un)" != "${SERVICE_USER}" ]; then
+    SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
     echo "========================================================"
-    echo "⚙️ 检测到 root 权限，自动切换为 ${SERVICE_USER} 身份执行..."
+    echo "⚙️ 切换为 ${SERVICE_USER} 身份执行部署..."
     echo "========================================================"
-    if command -v runuser >/dev/null 2>&1; then
-        exec runuser -u "${SERVICE_USER}" -- "$0" "$@"
+    if [ "$(id -u)" -eq 0 ] && command -v runuser >/dev/null 2>&1; then
+        exec runuser -u "${SERVICE_USER}" -- env HOME="/home/${SERVICE_USER}" bash "${SCRIPT_PATH}" "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        exec sudo -H -u "${SERVICE_USER}" -- bash "${SCRIPT_PATH}" "$@"
     else
-        exec su - "${SERVICE_USER}" -c "$0 $*"
+        echo "❌ 无法切换到 ${SERVICE_USER}。请以该用户运行，或配置 sudo 后重试。" >&2
+        exit 1
     fi
 fi
 
@@ -37,11 +42,10 @@ export PATH="/home/calcury/nodejs/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 export PM2_HOME="/home/calcury/.pm2"
 export GIT_TERMINAL_PROMPT=0
 
-# 4. 检查目录及 PM2 socket 写权限，若当前用户无权修改或非服务账号则自动通过 sudo 切换
-if [ ! -w "${APP_DIR}" ] || [ ! -w "${PM2_HOME}" ] || { [ -e "${PM2_HOME}/rpc.sock" ] && [ ! -w "${PM2_HOME}/rpc.sock" ]; }; then
-    echo "⚠️ 权限检查: 当前用户 (${CURRENT_USER}) 对应用、PM2 目录或 rpc.sock 无直接写权限。"
-    echo "👉 正在尝试自动通过 sudo 获取必要权限执行..."
-    exec sudo "$0" "$@"
+# 4. 服务账号无权写入时直接报错，避免反复切换用户。
+if [ ! -w "${APP_DIR}" ] || { [ -e "${PM2_HOME}" ] && [ ! -w "${PM2_HOME}" ]; }; then
+    echo "❌ 权限检查失败: ${CURRENT_USER} 无法写入应用目录或 PM2 目录。请检查目录所有权和权限。" >&2
+    exit 1
 fi
 
 # 5. 进入应用目录并设置 git 安全目录
@@ -88,12 +92,7 @@ find "${APP_DIR}/client/dist" -type d -exec chmod g+s {} + 2>/dev/null || true
 # 9. 重启或启动 PM2 服务
 echo ""
 echo "🔄 [4/4] 重启后台服务 (${SERVICE_NAME})..."
-if pm2 describe "${SERVICE_NAME}" >/dev/null 2>&1; then
-    pm2 restart "${SERVICE_NAME}"
-else
-    echo "⚠️ 未发现已运行的 ${SERVICE_NAME} 进程，尝试通过 ecosystem.config.cjs 启动..."
-    pm2 start ecosystem.config.cjs
-fi
+pm2 startOrRestart ecosystem.config.cjs --only "${SERVICE_NAME}"
 
 echo ""
 echo "========================================================"

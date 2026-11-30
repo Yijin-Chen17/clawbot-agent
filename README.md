@@ -29,6 +29,10 @@
 
 ## 🚀 快速启动
 
+### Linux 多用户部署
+
+服务器管理员可执行一次 `sudo bash scripts/install-shared-deploy.sh`，安装共享命令。之后任何本地用户都可运行 `clawbot-deploy`，脚本会以 `calcury` 身份更新、构建并重启服务。该配置允许所有本地用户触发部署；由于部署脚本会执行仓库中的代码，请确保本地用户和仓库写入者均受信任。安装脚本需要 sudo/visudo，且不会修复已有的 `calcury` 目录或 PM2 文件所有权问题。
+
 ### 1. 安装依赖
 本项目已配置好 Node.js + TypeScript 全栈环境：
 ```bash

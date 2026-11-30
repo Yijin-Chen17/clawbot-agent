@@ -109,6 +109,9 @@ export interface ScheduleOptions {
   advanceDeadlineDays?: number;
   releaseTimeMs?: number;
   futureWindows?: Window[];
+  concurrentWindows?: Window[];
+  concurrentFutureWindows?: Window[];
+  concurrentCapMinutes?: number;
   allocationDebt?: Map<number, number>;
   collectWindows?: (windows: Window[]) => void;
 }
@@ -1032,6 +1035,9 @@ export function runSingleDaySchedule(
       advanceDeadlineDays,
       debt: options.allocationDebt,
       timezone,
+      concurrentWindows: options.concurrentWindows,
+      concurrentFuture: options.concurrentFutureWindows,
+      concurrentCap: options.concurrentCapMinutes,
     }
   );
 
@@ -1132,9 +1138,17 @@ export function scheduleTaskGroupInHorizon(
   occupiedDailyMinutes?: Map<string, number>,
   recurringByDate?: Map<string, Array<{ instanceId: number; task: Task }>>,
   recurringAllocations?: Map<number, ScheduledTaskBlock[]>,
-  recurringRejectByInstance?: Map<number, { code: string; text: string }>
+  recurringRejectByInstance?: Map<number, { code: string; text: string }>,
+  concurrentTrack?: {
+    fixedEvents: FixedCalendarBlock[];
+    bufferMinutes?: number;
+    occupiedDailyMinutes?: Map<string, number>;
+    recurringByDate?: Map<string, Array<{ instanceId: number; task: Task }>>;
+  }
 ): void {
-  const hasRecurring = Boolean(recurringByDate && recurringByDate.size > 0);
+  const hasRecurring =
+    Boolean(recurringByDate && recurringByDate.size > 0) ||
+    Boolean(concurrentTrack?.recurringByDate && concurrentTrack.recurringByDate.size > 0);
   if (groupTasks.length === 0 && !hasRecurring) return;
 
   const taskMap = new Map<number, Task>(groupTasks.map(t => [t.id, { ...t }]));
@@ -1155,6 +1169,17 @@ export function scheduleTaskGroupInHorizon(
     releaseTimeMs: config.releaseTimeMsToday,
   });
 
+  const concurrentHorizonWindows = concurrentTrack
+    ? getHorizonWindows(now, horizonDays, concurrentTrack.fixedEvents, {
+        timezone: config.timezone,
+        workStartHour: config.workStartHour,
+        workEndHour: config.workEndHour,
+        workWindows: config.workWindows,
+        bufferMinutes: concurrentTrack.bufferMinutes ?? 0,
+        releaseTimeMs: config.releaseTimeMsToday,
+      })
+    : undefined;
+
   const baseKey = config.timezone ? getAccountLocalDateKey(now, config.timezone) : null;
 
   for (let dayOffset = 0; dayOffset < horizonDays; dayOffset++) {
@@ -1171,7 +1196,10 @@ export function scheduleTaskGroupInHorizon(
     const onceCandidates = Array.from(remainingTaskIds)
       .map(id => taskMap.get(id)!)
       .filter(Boolean);
-    const dayRecurringEntries = recurringByDate?.get(dkForCap) || [];
+    const dayRecurringEntries = [
+      ...(recurringByDate?.get(dkForCap) || []),
+      ...(concurrentTrack?.recurringByDate?.get(dkForCap) || []),
+    ];
     const dayRecurringTaskIdToInstanceId = new Map<number, number>(
       dayRecurringEntries.map(e => [e.task.id, e.instanceId])
     );
@@ -1184,6 +1212,9 @@ export function scheduleTaskGroupInHorizon(
     const alreadyUsed = occupiedDailyMinutes?.get(dkForCap) || 0;
     const baseCap = config.exactDailyCapMinutes ?? EFFECTIVE_DAILY_CAP_MINUTES;
     const dayCap = Math.max(0, baseCap - alreadyUsed);
+    const concurrentDayCap = concurrentTrack
+      ? Math.max(0, baseCap - (concurrentTrack.occupiedDailyMinutes?.get(dkForCap) || 0))
+      : undefined;
 
     const dayResult = runSingleDaySchedule(candidates, fixedEvents, {
       targetDate,
@@ -1209,6 +1240,9 @@ export function scheduleTaskGroupInHorizon(
       releaseTimeMs: dayOffset === 0 ? config.releaseTimeMsToday : undefined,
       allocationDebt,
       futureWindows: horizonWindows.slice(dayOffset + 1).flat(),
+      concurrentWindows: concurrentHorizonWindows?.[dayOffset],
+      concurrentFutureWindows: concurrentHorizonWindows?.slice(dayOffset + 1).flat(),
+      concurrentCapMinutes: concurrentDayCap,
     });
 
     for (const block of dayResult.scheduledBlocks) {
@@ -1598,11 +1632,8 @@ export function replanUserTasks(
     const remainingTaskIds = new Set<number>(movableTasksToSchedule.map(t => t.id));
     const rejectReasonByTaskId = new Map<number, { code: string; text: string }>();
 
-    const exclusiveTasks = movableTasksToSchedule.filter(t => t.is_concurrent !== 1);
-    const concurrentTasks = movableTasksToSchedule.filter(t => t.is_concurrent === 1);
-
     scheduleTaskGroupInHorizon(
-      exclusiveTasks,
+      movableTasksToSchedule,
       exclusiveFixedBusy,
       now,
       horizonDays,
@@ -1613,21 +1644,13 @@ export function replanUserTasks(
       usedMovableExclusiveByDay,
       recurringExclusiveByDate,
       recurringAllocatedByInstance,
-      recurringRejectByInstance
-    );
-    scheduleTaskGroupInHorizon(
-      concurrentTasks,
-      concurrentFixedBusy,
-      now,
-      horizonDays,
-      { ...horizonConfig, bufferMinutes: 0 },
-      taskAllocations,
-      remainingTaskIds,
-      rejectReasonByTaskId,
-      usedMovableConcurrentByDay,
-      recurringConcurrentByDate,
-      recurringAllocatedByInstance,
-      recurringRejectByInstance
+      recurringRejectByInstance,
+      {
+        fixedEvents: concurrentFixedBusy,
+        bufferMinutes: 0,
+        occupiedDailyMinutes: usedMovableConcurrentByDay,
+        recurringByDate: recurringConcurrentByDate,
+      }
     );
 
     const instancePlans: ProposedInstancePlan[] = [];
